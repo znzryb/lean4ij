@@ -3,12 +3,16 @@ package lean4ij.project
 import com.google.gson.Gson
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import kotlinx.serialization.json.Json
+import lean4ij.setting.Lean4Settings
 import lean4ij.util.fromJson
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.nio.file.Files
 import java.nio.file.Path
 
 data class GitHubTag(val name: String)
@@ -122,8 +126,59 @@ class ToolchainService(val project: Project) {
         private val ARGUMENT_SEPARATOR = Regex("\\s+")
         const val TOOLCHAIN_FILE_NAME = "lean-toolchain"
 
+        /**
+         * Returns the lean-toolchain path used by this project. First tries the project root.
+         * If absent, falls back to the configured central playground path (loose-file mode).
+         * Caller should still check `.toFile().isFile` on the returned path.
+         */
         fun expectedToolchainPath(project: Project): Path {
-            return Path.of(project.basePath!!, TOOLCHAIN_FILE_NAME)
+            val projectToolchain = Path.of(project.basePath!!, TOOLCHAIN_FILE_NAME)
+            if (projectToolchain.toFile().isFile) {
+                return projectToolchain
+            }
+            val centralPath = service<Lean4Settings>().centralPlaygroundPath
+            return Path.of(centralPath, TOOLCHAIN_FILE_NAME)
+        }
+
+        /**
+         * True when the IDE project root has no lean-toolchain (so the plugin will use
+         * the central playground's toolchain + run `lean --server` directly).
+         */
+        fun isLooseFileMode(project: Project): Boolean {
+            val projectToolchain = Path.of(project.basePath!!, TOOLCHAIN_FILE_NAME)
+            return !projectToolchain.toFile().isFile
+        }
+
+        /**
+         * Builds LEAN_PATH for loose-file mode by globbing the central playground's
+         * .lake/packages/<pkg>/.lake/build/lib/lean, then central .lake/build/lib/lean,
+         * then the toolchain's lib/lean (Lean stdlib). Mirrors the order produced by
+         * `lake env printenv LEAN_PATH` so import resolution matches.
+         */
+        fun computeLeanPath(toolchainPath: Path): String {
+            val parts = mutableListOf<String>()
+            val centralPath = Path.of(service<Lean4Settings>().centralPlaygroundPath)
+
+            val packagesDir = centralPath.resolve(".lake/packages")
+            if (Files.exists(packagesDir)) {
+                Files.list(packagesDir).use { stream ->
+                    stream.forEach { pkgDir ->
+                        val libDir = pkgDir.resolve(".lake/build/lib/lean")
+                        if (Files.exists(libDir)) {
+                            parts.add(libDir.toString())
+                        }
+                    }
+                }
+            }
+            val centralLib = centralPath.resolve(".lake/build/lib/lean")
+            if (Files.exists(centralLib)) {
+                parts.add(centralLib.toString())
+            }
+            val toolchainLib = toolchainPath.resolve("lib/lean")
+            if (Files.exists(toolchainLib)) {
+                parts.add(toolchainLib.toString())
+            }
+            return parts.joinToString(File.pathSeparator)
         }
     }
 
@@ -136,18 +191,33 @@ class ToolchainService(val project: Project) {
     }
 
     /**
-     * Run a lean file using lake env, for lean it's ran as the command
-     * `lean --run <file>`,
-     * but using lake it handles the imports like Mathlib
-     * TODO test arguments and working directory
+     * Run a lean file. Real lake projects go through `lake env lean --run` (lake resolves
+     * LEAN_PATH from the project's lakefile). Loose-file projects (no lean-toolchain in
+     * the IDE project root) go through plain `lean --run` with LEAN_PATH/LEAN_SYSROOT
+     * injected from the central playground — same source as the LSP path in
+     * LeanLanguageServerProvider.getUserEnvironmentVariables(), so import resolution
+     * matches between editor and run.
      */
     fun commandLineForRunningLeanFile(filePath: String, arguments: String = ""): GeneralCommandLine {
+        if (isLooseFileMode(project)) {
+            val lean = leanPath ?: expectedToolchainPath().resolve("bin/lean")
+            val command = mutableListOf(lean.toString(), "--run", filePath)
+            if (arguments.isNotEmpty()) {
+                command.addAll(arguments.split(ARGUMENT_SEPARATOR))
+            }
+            return GeneralCommandLine(*command.toTypedArray()).apply {
+                toolChainPath?.let { tcPath ->
+                    this.environment["LEAN_PATH"] = computeLeanPath(tcPath)
+                    this.environment["LEAN_SYSROOT"] = tcPath.toString()
+                }
+                this.workDirectory = Path.of(filePath).parent.toFile()
+            }
+        }
         val command = mutableListOf(lakePath.toString(), "env", "lean", "--run", filePath)
         if (arguments.isNotEmpty()) {
             command.addAll(arguments.split(ARGUMENT_SEPARATOR))
         }
         return GeneralCommandLine(*command.toTypedArray()).apply {
-            // TODO it seems that running a file with lake requires the project root as the work directory
             this.workDirectory = Path.of(project.basePath!!).toFile()
         }
     }

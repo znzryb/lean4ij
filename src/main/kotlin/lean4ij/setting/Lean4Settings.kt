@@ -67,6 +67,12 @@ class Lean4Settings : PersistentStateComponent<Lean4Settings> {
     var showMessagesInInternalInfoview = true
     var showExpectedTypeInInternalInfoview = true
 
+    // Loose-file mode: when project root has no lean-toolchain, fallback to this central
+    // playground path. Plugin uses its lean-toolchain + glob .lake/packages/* for LEAN_PATH,
+    // then starts `lean --server` directly (instead of `lake serve`) so loose .lean files
+    // outside any lake project can still get LSP/infoview with full mathlib resolution.
+    var centralPlaygroundPath: String = System.getProperty("user.home") + "/Code/lean-playground"
+
     // TODO this in fact can be different to implement the immutable state directly rather than using an
     //      extra class
     override fun getState() = this
@@ -145,6 +151,10 @@ fun Lean4SettingsView.createComponent(settings: Lean4Settings) = panel {
         int("Debouncing time for triggering workspace symbol/class request", settings::workspaceSymbolTriggerDebouncingTime, 200, 3000)
             .enabledIf(workspaceSymbolsOrClassesRequestsStrategy.isSelecting("debounce"))
         boolean("Enable lsp completion", settings::enableLspCompletion)
+    }
+    group("Loose-file Mode (no lean-toolchain in project root)") {
+        string("Central playground path (provides toolchain + LEAN_PATH for loose .lean files)", settings::centralPlaygroundPath)
+            .comment("When the IDE project root has no lean-toolchain, the plugin falls back to this path's lean-toolchain and starts `lean --server` with LEAN_PATH derived from its .lake/packages, so loose .lean files (e.g. inside a non-Lean project) can still get full LSP + Mathlib resolution.")
     }
     group("Infoview Settings") {
         select(

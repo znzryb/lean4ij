@@ -113,9 +113,16 @@ internal class LeanLanguageServerProvider(val project: Project) : ProcessStreamC
         toolchainService.lakePath = lake
         toolchainService.leanPath = lean
 
-        // TODO should check if lake exists?
-        commands = listOf(lake.toString(), "serve", "--", project.basePath)
-        workingDirectory = project.basePath
+        // Dual mode: lake serve (for lake projects) vs lean --server (for loose files
+        // resolved via central playground). The central LEAN_PATH/LEAN_SYSROOT are
+        // injected in getUserEnvironmentVariables() below.
+        if (ToolchainService.isLooseFileMode(project)) {
+            commands = listOf(lean.toString(), "--server")
+            workingDirectory = project.basePath
+        } else {
+            commands = listOf(lake.toString(), "serve", "--", project.basePath)
+            workingDirectory = project.basePath
+        }
     }
 
     /**
@@ -176,12 +183,20 @@ internal class LeanLanguageServerProvider(val project: Project) : ProcessStreamC
     private val tempLogDir = Files.createTempDirectory(Path.of(PathManager.getTempPath()), "lean-lsp").toString()
 
     override fun getUserEnvironmentVariables(): MutableMap<String, String> {
+        val env = mutableMapOf<String, String>()
         if (lean4Settings.enableLeanServerLog) {
             thisLogger().info("lean lsp log dir set to $tempLogDir")
             project.notify("lean lsp log dir set to $tempLogDir")
-            return mutableMapOf("LEAN_SERVER_LOG_DIR" to tempLogDir)
+            env["LEAN_SERVER_LOG_DIR"] = tempLogDir
         }
-        return mutableMapOf()
+        if (ToolchainService.isLooseFileMode(project)) {
+            val toolchainService = project.service<ToolchainService>()
+            toolchainService.toolChainPath?.let { tcPath ->
+                env["LEAN_PATH"] = ToolchainService.computeLeanPath(tcPath)
+                env["LEAN_SYSROOT"] = tcPath.toString()
+            }
+        }
+        return env
     }
 
     override fun getInitializationOptions(rootUri: VirtualFile?): Any {
